@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
     - name: Checkout Repository
@@ -31,3 +33,22 @@ jobs:
       with:
         name: preader-release-apk
         path: app/build/outputs/apk/**/*.apk
+
+    - name: Create GitHub Release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        TAG="v1.0.${{ github.run_number }}"
+        APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+        if [ -z "$APK_FILE" ]; then
+          echo "Release APK not found"
+          exit 1
+        fi
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release upload "$TAG" "$APK_FILE" --clobber
+        else
+          gh release create "$TAG" "$APK_FILE" \
+            --target "${{ github.sha }}" \
+            --title "preader $TAG" \
+            --generate-notes
+        fi
