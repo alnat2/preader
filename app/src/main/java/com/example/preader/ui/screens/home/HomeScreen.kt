@@ -284,16 +284,11 @@ fun HomeScreen(
                             if (!isValid) {
                                 errorDialogPageId = page.id
                             } else {
-                                coroutineScope.launch {
-                                    settingsRepository.addOrUpdatePage(page.copy(firstOpenedAt = page.firstOpenedAt))
-                                    onNavigateToReader(page.id)
-                                }
+                                onNavigateToReader(page.id)
                             }
                         },
                         onReset = {
-                            coroutineScope.launch {
-                                settingsRepository.resetProgress(page.id)
-                            }
+                            settingsRepository.updateProgressAsync(page.id, 0.0, 0)
                         },
                         onDelete = {
                             triggerDelete(page.id)

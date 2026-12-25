@@ -1,27 +1,109 @@
 package com.example.preader.data
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.preader.domain.ReadingPage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
-class SettingsRepository(private val context: Context) {
+private const val TAG = "SettingsRepository"
 
+internal fun sanitizeRatio(ratio: Double): Double =
+    if (ratio.isFinite()) ratio.coerceIn(0.0, 1.0) else 0.0
+
+/**
+ * Executes async persistence operations strictly in FIFO order and prevents failures
+ * from crashing the process, stalling subsequent writes, or hanging awaitPending().
+ */
+internal class SerialWriteQueue(
+    scope: CoroutineScope,
+    private val onError: (Throwable) -> Unit
+) {
+    private sealed interface QueuedItem {
+        class Operation(val block: suspend () -> Unit) : QueuedItem
+        class Marker(val deferred: CompletableDeferred<Unit>) : QueuedItem
+    }
+
+    private val channel = Channel<QueuedItem>(Channel.UNLIMITED)
+
+    init {
+        val job = scope.launch {
+            for (item in channel) {
+                when (item) {
+                    is QueuedItem.Operation -> {
+                        try {
+                            item.block()
+                        } catch (e: CancellationException) {
+                            if (!currentCoroutineContext().isActive) {
+                                throw e
+                            }
+                            onError(e)
+                        } catch (e: Throwable) {
+                            onError(e)
+                        }
+                    }
+                    is QueuedItem.Marker -> item.deferred.complete(Unit)
+                }
+            }
+        }
+        job.invokeOnCompletion {
+            channel.close()
+            while (true) {
+                val pending = channel.tryReceive().getOrNull() ?: break
+                if (pending is QueuedItem.Marker) {
+                    pending.deferred.complete(Unit)
+                }
+            }
+        }
+    }
+
+    fun enqueue(operation: suspend () -> Unit): Boolean {
+        return channel.trySend(QueuedItem.Operation(operation)).isSuccess
+    }
+
+    suspend fun awaitPending() {
+        val marker = CompletableDeferred<Unit>()
+        if (channel.trySend(QueuedItem.Marker(marker)).isSuccess) {
+            marker.await()
+        }
+    }
+}
+
+// Process-wide scope and FIFO queue so saves triggered from lifecycle/onDispose are not cancelled
+// on navigation and cannot overtake each other on Dispatchers.IO.
+private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val persistenceQueue = SerialWriteQueue(
+    scope = persistenceScope,
+    onError = { error -> Log.e(TAG, "Failed to persist reading progress", error) }
+)
+
+class SettingsRepository(context: Context) {
+
+    private val appContext = context.applicationContext
     private val PAGES_KEY = stringPreferencesKey("pages_history")
     
     // Configured JSON to ignore unknown keys for backwards compatibility
     private val json = Json { ignoreUnknownKeys = true }
 
-    val pagesFlow: Flow<List<ReadingPage>> = context.dataStore.data.map { preferences ->
+    val pagesFlow: Flow<List<ReadingPage>> = appContext.dataStore.data.map { preferences ->
         val jsonString = preferences[PAGES_KEY] ?: "[]"
         try {
             json.decodeFromString<List<ReadingPage>>(jsonString)
@@ -31,7 +113,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun addOrUpdatePage(page: ReadingPage) {
-        context.dataStore.edit { preferences ->
+        appContext.dataStore.edit { preferences ->
             val jsonString = preferences[PAGES_KEY] ?: "[]"
             val currentPages = try {
                 json.decodeFromString<List<ReadingPage>>(jsonString).toMutableList()
@@ -61,28 +143,46 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun resetProgress(pageId: String) {
-        context.dataStore.edit { preferences ->
+    fun updateProgressAsync(pageId: String, positionRatio: Double, progressPercent: Int) {
+        val safeRatio = sanitizeRatio(positionRatio)
+        val safePercent = progressPercent.coerceIn(0, 100)
+        persistenceQueue.enqueue {
+            updateProgress(pageId, safeRatio, safePercent)
+        }
+    }
+
+    suspend fun awaitPendingWrites() {
+        persistenceQueue.awaitPending()
+    }
+
+    suspend fun updateProgress(pageId: String, positionRatio: Double, progressPercent: Int) {
+        val clampedRatio = sanitizeRatio(positionRatio)
+        val clampedPercent = progressPercent.coerceIn(0, 100)
+        appContext.dataStore.edit { preferences ->
             val jsonString = preferences[PAGES_KEY] ?: "[]"
             val currentPages = try {
                 json.decodeFromString<List<ReadingPage>>(jsonString).toMutableList()
             } catch (e: Exception) {
-                mutableListOf()
+                return@edit
             }
 
             val existingIndex = currentPages.indexOfFirst { it.id == pageId }
             if (existingIndex != -1) {
                 currentPages[existingIndex] = currentPages[existingIndex].copy(
-                    positionRatio = 0.0,
-                    progressPercent = 0
+                    positionRatio = clampedRatio,
+                    progressPercent = clampedPercent
                 )
                 preferences[PAGES_KEY] = json.encodeToString(currentPages)
             }
         }
     }
 
+    suspend fun resetProgress(pageId: String) {
+        updateProgress(pageId, 0.0, 0)
+    }
+
     suspend fun deletePage(pageId: String) {
-        context.dataStore.edit { preferences ->
+        appContext.dataStore.edit { preferences ->
             val jsonString = preferences[PAGES_KEY] ?: "[]"
             val currentPages = try {
                 json.decodeFromString<List<ReadingPage>>(jsonString).toMutableList()
