@@ -16,6 +16,8 @@ android {
         applicationId = "com.example.preader"
         minSdk = 34
         targetSdk = 36
+        // NOTE: CI passes versionCode = 100000 + github.run_number (see .github/workflows/android.yml)
+        // to stay above an older installed build with versionCode=99999 and preserve user data.
         val ciVersionCode = project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 1
         val ciVersionName = project.findProperty("versionName")?.toString() ?: "1.0"
 

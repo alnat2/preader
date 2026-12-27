@@ -26,7 +26,12 @@ jobs:
       run: chmod +x gradlew
 
     - name: Build Release APK
-      run: ./gradlew assembleRelease -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }}
+      # HACK: Offset versionCode by +100000 because an older device build (2026-07-15) was
+      # installed with versionCode=99999. Without this offset, CI builds using github.run_number
+      # (e.g. 9) fail with INSTALL_FAILED_VERSION_DOWNGRADE (shown by HyperOS/MIUI as a misleading
+      # "package appears to be invalid" error). Keeping this offset lets updates install in place
+      # without uninstalling or losing saved articles and reading progress.
+      run: ./gradlew assembleRelease -PversionCode=$((100000 + ${{ github.run_number }})) -PversionName=1.0.${{ github.run_number }}
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
